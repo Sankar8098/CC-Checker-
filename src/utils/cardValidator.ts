@@ -11,10 +11,14 @@ export interface CardNetworkSpec {
   lengths: number[];
   cvvLength: number;
   defaultPrefix: string;
+  /** Regex tested against the full digit string (anchored at start). */
+  pattern: RegExp;
+  /** Minimum digits needed before the network can be positively identified. */
+  minDetectDigits: number;
 }
 
 export interface ValidationSettings {
-  referenceMonthYear: string; // MM/YY, e.g. "12/26"
+  referenceMonthYear: string; // MM/YY
   enforceExpiryDate: boolean;
   enforceLuhn: boolean;
   enforceCvvLength: boolean;
@@ -36,12 +40,55 @@ export const DEFAULT_SETTINGS: ValidationSettings = {
 };
 
 export const CARD_NETWORKS: CardNetworkSpec[] = [
-  { name: 'Visa', lengths: [13, 16, 19], cvvLength: 3, defaultPrefix: '4111' },
-  { name: 'Mastercard', lengths: [16], cvvLength: 3, defaultPrefix: '5500' },
-  { name: 'American Express', lengths: [15], cvvLength: 4, defaultPrefix: '3782' },
-  { name: 'JCB', lengths: [16], cvvLength: 3, defaultPrefix: '3530' },
-  { name: 'UnionPay', lengths: [16, 17, 18, 19], cvvLength: 3, defaultPrefix: '6221' },
-  { name: 'Discover', lengths: [16], cvvLength: 3, defaultPrefix: '6011' },
+  {
+    name: 'Visa',
+    lengths: [13, 16, 19],
+    cvvLength: 3,
+    defaultPrefix: '4111',
+    pattern: /^4/,
+    minDetectDigits: 1,
+  },
+  {
+    name: 'Mastercard',
+    lengths: [16],
+    cvvLength: 3,
+    defaultPrefix: '5500',
+    // 51-55, 2221-2720
+    pattern: /^(5[1-5]|2(2[2-9][1-9]|2[3-9]\d|7[01]\d|720))/,
+    minDetectDigits: 4,
+  },
+  {
+    name: 'American Express',
+    lengths: [15],
+    cvvLength: 4,
+    defaultPrefix: '3782',
+    pattern: /^3[47]/,
+    minDetectDigits: 2,
+  },
+  {
+    name: 'JCB',
+    lengths: [16, 17, 18, 19],
+    cvvLength: 3,
+    defaultPrefix: '3530',
+    pattern: /^35(2[89]|[3-8]\d)/,
+    minDetectDigits: 4,
+  },
+  {
+    name: 'UnionPay',
+    lengths: [16, 17, 18, 19],
+    cvvLength: 3,
+    defaultPrefix: '6221',
+    pattern: /^62/,
+    minDetectDigits: 2,
+  },
+  {
+    name: 'Discover',
+    lengths: [16],
+    cvvLength: 3,
+    defaultPrefix: '6011',
+    pattern: /^(6011|65|64[4-9])/,
+    minDetectDigits: 4,
+  },
 ];
 
 export type CheckStatus = 'pass' | 'fail' | 'dash';
@@ -50,60 +97,39 @@ export interface CardCheckResult {
   digits: string;
   formattedNumber: string;
   maskedFormattedNumber: string;
+  displayNumber: string;
   network: CardNetworkSpec | null;
   verdict: 'waiting' | 'valid' | 'failed';
   errorCount: number;
   summaryMessage: string;
-  invalidFields: {
-    number: boolean;
-    expiry: boolean;
-    cvv: boolean;
-  };
+  invalidFields: { number: boolean; expiry: boolean; cvv: boolean };
   checks: {
-    digitsLength: {
-      value: string;
-      status: CheckStatus;
-      detail?: string;
-    };
-    network: {
-      name: CardNetworkName | null;
-      status: CheckStatus;
-      detail?: string;
-    };
-    lengthMatchesNetwork: {
-      value: string;
-      status: CheckStatus;
-      detail?: string;
-    };
-    luhn: {
-      value: string;
-      status: CheckStatus;
-      detail?: string;
-      remainder: number | null;
-    };
-    expiry: {
-      value: string;
-      status: CheckStatus;
-      detail?: string;
-    };
-    cvv: {
-      value: string;
-      status: CheckStatus;
-      detail?: string;
-    };
+    digitsLength: { value: string; status: CheckStatus; detail?: string };
+    network: { name: CardNetworkName | null; status: CheckStatus; detail?: string };
+    lengthMatchesNetwork: { value: string; status: CheckStatus; detail?: string };
+    luhn: { value: string; status: CheckStatus; detail?: string; remainder: number | null };
+    expiry: { value: string; status: CheckStatus; detail?: string };
+    cvv: { value: string; status: CheckStatus; detail?: string };
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Network detection                                                   */
+/* ------------------------------------------------------------------ */
+
 export function detectNetwork(digits: string): CardNetworkSpec | null {
   if (!digits) return null;
-  if (/^4/.test(digits)) return CARD_NETWORKS[0];
-  if (/^(5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720)/.test(digits)) return CARD_NETWORKS[1];
-  if (/^3[47]/.test(digits)) return CARD_NETWORKS[2];
-  if (/^35(2[89]|[3-8]\d)/.test(digits)) return CARD_NETWORKS[3];
-  if (/^62/.test(digits)) return CARD_NETWORKS[4];
-  if (/^(6011|65|64[4-9])/.test(digits)) return CARD_NETWORKS[5];
+  for (const spec of CARD_NETWORKS) {
+    if (digits.length >= spec.minDetectDigits && spec.pattern.test(digits)) {
+      return spec;
+    }
+  }
   return null;
 }
+
+/* ------------------------------------------------------------------ */
+/* Luhn                                                                */
+/* ------------------------------------------------------------------ */
 
 export function computeLuhn(digits: string): { valid: boolean; remainder: number; sum: number } {
   let sum = 0;
@@ -119,48 +145,99 @@ export function computeLuhn(digits: string): { valid: boolean; remainder: number
   }
   const remainder = sum % 10;
   return {
-    valid: digits.length > 0 && remainder === 0,
+    valid: digits.length >= 2 && remainder === 0,
     remainder,
     sum,
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Formatting                                                          */
+/* ------------------------------------------------------------------ */
+
+/** Splits into groups without ever truncating digits. */
+function groupDigits(digits: string, groups: number[]): string {
+  const out: string[] = [];
+  let i = 0;
+  for (const g of groups) {
+    if (i >= digits.length) break;
+    out.push(digits.slice(i, i + g));
+    i += g;
+  }
+  if (i < digits.length) out.push(digits.slice(i));
+  return out.filter(Boolean).join(' ');
+}
+
 export function formatCardDigits(digits: string, network: CardNetworkSpec | null): string {
   if (!digits) return '—';
-  if (network && network.name === 'American Express') {
-    return digits.replace(/^(\d{0,4})(\d{0,6})(\d{0,5}).*/, (_, a, b, c) =>
-      [a, b, c].filter(Boolean).join(' ')
-    );
+  if (network?.name === 'American Express') {
+    return groupDigits(digits, [4, 6, 5]);
   }
-  return digits.replace(/(\d{4})(?=\d)/g, '$1 ');
+  // Visa 19-digit, UnionPay 16-19, etc. — group by 4
+  return groupDigits(digits, [4, 4, 4, 4, 4]);
 }
 
 export function maskCardDigits(digits: string, network: CardNetworkSpec | null): string {
   if (!digits) return '—';
   if (digits.length <= 8) return formatCardDigits(digits, network);
+
   const masked =
     digits.slice(0, 4) +
-    '•'.repeat(Math.max(0, digits.length - 8)) +
+    '•'.repeat(digits.length - 8) +
     digits.slice(-4);
-  if (network && network.name === 'American Express') {
-    return masked.replace(/^(.{0,4})(.{0,6})(.{0,5}).*/, (_, a, b, c) =>
-      [a, b, c].filter(Boolean).join(' ')
-    );
+
+  // Re‑group the *masked* string using the same grouping rules.
+  if (network?.name === 'American Express') {
+    return groupDigits(masked, [4, 6, 5]);
   }
-  return masked.replace(/(.{4})(?=.)/g, '$1 ');
+  return groupDigits(masked, [4, 4, 4, 4, 4]);
 }
+
+/* ------------------------------------------------------------------ */
+/* Live input formatters (driven by autoFormatInput)                   */
+/* ------------------------------------------------------------------ */
+
+/** Formats a raw expiry string into MM/YY as the user types. */
+export function formatExpiryInput(raw: string): string {
+  const d = raw.replace(/\D/g, '').slice(0, 4);
+  if (d.length <= 2) return d;
+  return `${d.slice(0, 2)}/${d.slice(2)}`;
+}
+
+/** Formats a raw CVV string (digits only, capped at maxLen). */
+export function formatCvvInput(raw: string, maxLen = 4): string {
+  return raw.replace(/\D/g, '').slice(0, maxLen);
+}
+
+/** Formats a raw card number for live display. */
+export function formatNumberInput(
+  raw: string,
+  settings: ValidationSettings = DEFAULT_SETTINGS
+): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 19);
+  if (!settings.autoFormatInput) return digits;
+  return formatCardDigits(digits, detectNetwork(digits));
+}
+
+/* ------------------------------------------------------------------ */
+/* Reference date                                                      */
+/* ------------------------------------------------------------------ */
 
 export function parseReferenceDate(ref: string): { month: number; year: number } {
   const match = /^(\d{2})\/(\d{2})$/.exec(ref.trim());
   if (match) {
     const m = parseInt(match[1], 10);
     const y = 2000 + parseInt(match[2], 10);
-    if (m >= 1 && m <= 12) {
-      return { month: m, year: y };
-    }
+    if (m >= 1 && m <= 12) return { month: m, year: y };
   }
-  return { month: 12, year: 2026 };
+  // Fallback: current date (safer than hard-coded 2026).
+  const now = new Date();
+  return { month: now.getMonth() + 1, year: now.getFullYear() };
 }
+
+/* ------------------------------------------------------------------ */
+/* Main validation                                                     */
+/* ------------------------------------------------------------------ */
 
 export function validateCard(
   rawNumber: string,
@@ -178,6 +255,7 @@ export function validateCard(
       digits: '',
       formattedNumber: '—',
       maskedFormattedNumber: '—',
+      displayNumber: '—',
       network: null,
       verdict: 'waiting',
       errorCount: 0,
@@ -196,7 +274,7 @@ export function validateCard(
 
   const failures: string[] = [];
 
-  // 1. Digits and length
+  // 1. Digits length (global 13–19)
   const digitsOk = digits.length >= 13 && digits.length <= 19;
   const digitsStatus: CheckStatus = digitsOk ? 'pass' : 'fail';
   let digitsDetail: string | undefined;
@@ -228,7 +306,7 @@ export function validateCard(
     failures.push(`length does not match ${net.name} rules`);
   }
 
-  // 4. Luhn checksum
+  // 4. Luhn
   const luhn = computeLuhn(digits);
   const canRunLuhn = net ? lenOk : digits.length >= 13;
   let luhnStatus: CheckStatus = 'dash';
@@ -286,8 +364,10 @@ export function validateCard(
     }
   }
 
-  // 6. CVV
-  const cvvDigits = rawCvv.replace(/\D/g, '');
+  // 6. CVV — reject non-digits instead of silently stripping
+  const rawCvvTrimmed = rawCvv.trim();
+  const cvvHasNonDigits = /\D/.test(rawCvvTrimmed);
+  const cvvDigits = rawCvvTrimmed.replace(/\D/g, '');
   const reqCvv = net ? net.cvvLength : 3;
   let cvvStatus: CheckStatus = 'dash';
   let cvvDetail: string | undefined;
@@ -298,6 +378,10 @@ export function validateCard(
       ? `Expects ${reqCvv} digits for ${net.name}, got 0`
       : 'CVV is missing (expected 3 or 4 digits)';
     failures.push(net ? `CVV digit count does not match ${net.name} rules` : 'CVV is missing');
+  } else if (cvvHasNonDigits) {
+    cvvStatus = 'fail';
+    cvvDetail = 'CVV must contain digits only';
+    failures.push('CVV contains non-digit characters');
   } else if (settings.enforceCvvLength && cvvDigits.length !== reqCvv) {
     cvvStatus = 'fail';
     cvvDetail = net
@@ -344,10 +428,13 @@ export function validateCard(
     summaryMessage = 'Check highlighted rows below.';
   }
 
+  const displayNumber = settings.maskMiddleDigits ? maskedFormattedNumber : formattedNumber;
+
   return {
     digits,
     formattedNumber,
     maskedFormattedNumber,
+    displayNumber,
     network: net,
     verdict: allPass ? 'valid' : 'failed',
     errorCount,
@@ -362,40 +449,24 @@ export function validateCard(
       cvv: cvvStatus === 'fail',
     },
     checks: {
-      digitsLength: {
-        value: `${digits.length} digits`,
-        status: digitsStatus,
-        detail: digitsDetail,
-      },
-      network: {
-        name: net ? net.name : null,
-        status: networkStatus,
-        detail: networkDetail,
-      },
-      lengthMatchesNetwork: {
-        value: lenValue,
-        status: lenStatus,
-        detail: lenDetail,
-      },
+      digitsLength: { value: `${digits.length} digits`, status: digitsStatus, detail: digitsDetail },
+      network: { name: net ? net.name : null, status: networkStatus, detail: networkDetail },
+      lengthMatchesNetwork: { value: lenValue, status: lenStatus, detail: lenDetail },
       luhn: {
         value: luhnValue,
         status: luhnStatus,
         detail: luhnDetail,
         remainder: canRunLuhn ? luhn.remainder : null,
       },
-      expiry: {
-        value: exp || '—',
-        status: expStatus,
-        detail: expDetail,
-      },
-      cvv: {
-        value: cvvDigits ? `${cvvDigits.length} digits` : '—',
-        status: cvvStatus,
-        detail: cvvDetail,
-      },
+      expiry: { value: exp || '—', status: expStatus, detail: expDetail },
+      cvv: { value: cvvDigits ? `${cvvDigits.length} digits` : '—', status: cvvStatus, detail: cvvDetail },
     },
   };
 }
+
+/* ------------------------------------------------------------------ */
+/* Bulk parsing                                                        */
+/* ------------------------------------------------------------------ */
 
 export type BulkRowVerdict = 'valid' | 'failed' | 'incomplete';
 
@@ -444,26 +515,23 @@ export function parseBulkInput(
       !result.digits ||
       !cleanExpiry ||
       !cleanCvv ||
-      (result.network ? result.digits.length < Math.min(...result.network.lengths) : result.digits.length < 13);
+      (result.network
+        ? result.digits.length < Math.min(...result.network.lengths)
+        : result.digits.length < 13);
 
+    // FIX: include lengthMatchesNetwork fail in hard fail.
     const hasHardFail =
       result.checks.network.status === 'fail' ||
+      result.checks.lengthMatchesNetwork.status === 'fail' ||
       result.checks.luhn.status === 'fail' ||
       (Boolean(cleanExpiry) && result.checks.expiry.status === 'fail') ||
-      (Boolean(cleanCvv) && result.checks.cvv.status === 'fail') ||
-      (result.network !== null &&
-        result.digits.length > Math.max(...result.network.lengths));
+      (Boolean(cleanCvv) && result.checks.cvv.status === 'fail');
 
     let verdict: BulkRowVerdict;
-    if (result.verdict === 'valid') {
-      verdict = 'valid';
-    } else if (hasHardFail) {
-      verdict = 'failed';
-    } else if (isMissingParts) {
-      verdict = 'incomplete';
-    } else {
-      verdict = 'failed';
-    }
+    if (result.verdict === 'valid') verdict = 'valid';
+    else if (hasHardFail) verdict = 'failed';
+    else if (isMissingParts) verdict = 'incomplete';
+    else verdict = 'failed';
 
     const indexLabel = String(idx + 1).padStart(2, '0');
     const formatted = result.digits ? result.formattedNumber : rawNumber || '—';
@@ -481,13 +549,19 @@ export function parseBulkInput(
       cvv: cleanCvv || '—',
       verdict,
       expiryInvalid: Boolean(cleanExpiry) && result.checks.expiry.status === 'fail',
-      cvvInvalid: Boolean(cleanCvv) && result.checks.cvv.status === 'fail',
+      // FIX: highlight CVV cell whenever CVV check failed, including missing.
+      cvvInvalid: result.checks.cvv.status === 'fail',
       result,
     };
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Test card generation                                                */
+/* ------------------------------------------------------------------ */
+
 export function generateLuhnCardNumber(prefix: string, targetLength: number): string {
+  if (targetLength < 2) return prefix.replace(/\D/g, '').slice(0, targetLength) || '0';
   const cleanPrefix = prefix.replace(/\D/g, '');
   let body = cleanPrefix.slice(0, targetLength - 1);
   while (body.length < targetLength - 1) {
@@ -495,7 +569,7 @@ export function generateLuhnCardNumber(prefix: string, targetLength: number): st
   }
 
   let sum = 0;
-  let alt = true; // last digit (check digit) is position 1 from right, so rightmost body digit is doubled
+  let alt = true;
   for (let i = body.length - 1; i >= 0; i--) {
     let n = parseInt(body[i], 10);
     if (alt) {
@@ -562,6 +636,10 @@ export function generateTestCards(options: {
   return cards;
 }
 
+/* ------------------------------------------------------------------ */
+/* Sample data                                                         */
+/* ------------------------------------------------------------------ */
+
 export const INITIAL_BULK_TEXT = `4111 1111 1111 1111|08/28|742
 5500 0055 5555 5559|11/27|319
 3782 822463 10005|05/29|8431
@@ -612,3 +690,4 @@ export const SAMPLE_40_BULK_TEXT = [
   '4024 0071 0902 3142|03/28|849',
   '6221 2600 0000|09/28|',
 ].join('\n');
+    
